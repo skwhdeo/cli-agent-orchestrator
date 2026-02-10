@@ -120,6 +120,24 @@ cao launch --agents codex_developer --provider codex
 echo "$CAO_TERMINAL_ID"
 ```
 
+### Install This Fix (Pinned Commit)
+
+If you want to install the verified fix set from commit `e483389`, use:
+
+```bash
+# 1) Run local CAO server from pinned commit
+uvx --from git+https://github.com/skwhdeo/cli-agent-orchestrator.git@e483389 cao-server
+
+# 2) Re-register cao-mcp-server for Codex (pass current terminal id)
+codex mcp remove cao-mcp-server >/dev/null 2>&1 || true
+codex mcp add cao-mcp-server \
+  --env CAO_TERMINAL_ID=<CURRENT_TERMINAL_ID> \
+  -- uvx --from git+https://github.com/skwhdeo/cli-agent-orchestrator.git@e483389 cao-mcp-server
+```
+
+You can also track the branch `@fix/codex-idle-detection-v098`, but pinning to
+`@e483389` is recommended for reproducibility.
+
 Optional automation (send input + fetch extracted last message) from another terminal:
 
 ```bash
