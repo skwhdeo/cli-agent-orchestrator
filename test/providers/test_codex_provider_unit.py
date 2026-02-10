@@ -229,6 +229,35 @@ class TestCodexProviderStatusDetection:
         assert status == TerminalStatus.ERROR
 
 
+    @patch("cli_agent_orchestrator.providers.codex.tmux_client")
+    def test_get_status_idle_with_prompt_not_at_end_due_to_status_line(self, mock_tmux):
+        mock_tmux.get_history.return_value = (
+            "Welcome to Codex\n"
+            "› Write tests for @filename\n"
+            "\n"
+            "  ? for shortcuts 100% context left\n"
+        )
+
+        provider = CodexProvider("test1234", "test-session", "window-0")
+        status = provider.get_status()
+
+        assert status == TerminalStatus.IDLE
+
+    @patch("cli_agent_orchestrator.providers.codex.tmux_client")
+    def test_get_status_idle_with_startup_banner_and_status_line(self, mock_tmux):
+        mock_tmux.get_history.return_value = (
+            "OpenAI Codex\n"
+            "model: gpt-5.3-codex medium\n"
+            "\n"
+            "  ? for shortcuts 100% context left\n"
+        )
+
+        provider = CodexProvider("test1234", "test-session", "window-0")
+        status = provider.get_status()
+
+        assert status == TerminalStatus.IDLE
+
+
 class TestCodexProviderMessageExtraction:
     def test_extract_last_message_success(self):
         output = load_fixture("codex_completed_output.txt")

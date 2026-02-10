@@ -14,9 +14,8 @@ logger = logging.getLogger(__name__)
 # Regex patterns for Codex output analysis
 ANSI_CODE_PATTERN = r"\x1b\[[0-9;]*m"
 IDLE_PROMPT_PATTERN = r"(?:❯|›|codex>)"
-# Match the prompt only if it appears at the end of the captured output.
-# Allows trailing text on the same line (e.g., "What would you like to do next?")
 IDLE_PROMPT_AT_END_PATTERN = rf"(?:^\s*{IDLE_PROMPT_PATTERN}\s*)\s*\Z"
+IDLE_PROMPT_IN_TAIL_PATTERN = rf"(?m)^\s*{IDLE_PROMPT_PATTERN}(?:\s|$).*$"
 IDLE_PROMPT_PATTERN_LOG = r"❯"
 ASSISTANT_PREFIX_PATTERN = r"^(?:assistant|codex|agent)\s*:"
 USER_PREFIX_PATTERN = r"^You\b"
@@ -24,6 +23,11 @@ USER_PREFIX_PATTERN = r"^You\b"
 PROCESSING_PATTERN = r"\b(thinking|working|running|executing|processing|analyzing)\b"
 WAITING_PROMPT_PATTERN = r"^(?:Approve|Allow)\b.*\b(?:y/n|yes/no|yes|no)\b"
 ERROR_PATTERN = r"^(?:Error:|ERROR:|Traceback \(most recent call last\):|panic:)"
+
+# Newer Codex UI (v0.98+) often renders a status line below the input prompt,
+# so the prompt is not necessarily the final line in tmux history.
+CODEX_STARTUP_BANNER_PATTERN = r"OpenAI Codex"
+CODEX_STATUS_LINE_PATTERN = r"\?\s+for shortcuts"
 
 
 class CodexProvider(BaseProvider):
@@ -53,6 +57,40 @@ class CodexProvider(BaseProvider):
         self._initialized = True
         return True
 
+    def _has_idle_signal(self, clean_output: str, tail_output: str) -> bool:
+        """Return True when output indicates Codex is waiting for input."""
+        has_prompt_at_end = bool(
+            re.search(IDLE_PROMPT_AT_END_PATTERN, clean_output, re.IGNORECASE | re.MULTILINE)
+        )
+        if has_prompt_at_end:
+            return True
+
+        has_prompt_in_tail = bool(
+            re.search(IDLE_PROMPT_IN_TAIL_PATTERN, tail_output, re.IGNORECASE | re.MULTILINE)
+        )
+        has_processing_in_tail = bool(
+            re.search(PROCESSING_PATTERN, tail_output, re.IGNORECASE | re.MULTILINE)
+        )
+
+        # If processing markers appear after an earlier prompt in the captured tail,
+        # treat as still processing.
+        if has_prompt_in_tail and not has_processing_in_tail:
+            return True
+
+        has_startup_banner = bool(
+            re.search(CODEX_STARTUP_BANNER_PATTERN, tail_output, re.IGNORECASE | re.MULTILINE)
+        )
+        has_status_line = bool(
+            re.search(CODEX_STATUS_LINE_PATTERN, tail_output, re.IGNORECASE | re.MULTILINE)
+        )
+
+        # During startup, Codex may render a full-screen UI where the input prompt
+        # is not the final captured line in tmux history.
+        if has_startup_banner and has_status_line:
+            return True
+
+        return False
+
     def get_status(self, tail_lines: Optional[int] = None) -> TerminalStatus:
         """Get Codex status by analyzing terminal output."""
         output = tmux_client.get_history(self.session_name, self.window_name, tail_lines=tail_lines)
@@ -61,7 +99,7 @@ class CodexProvider(BaseProvider):
             return TerminalStatus.ERROR
 
         clean_output = re.sub(ANSI_CODE_PATTERN, "", output)
-        tail_output = "\n".join(clean_output.splitlines()[-25:])
+        tail_output = "\n".join(clean_output.splitlines()[-50:])
 
         last_user = None
         for match in re.finditer(USER_PREFIX_PATTERN, clean_output, re.IGNORECASE | re.MULTILINE):
@@ -77,9 +115,7 @@ class CodexProvider(BaseProvider):
             )
         )
 
-        has_idle_prompt_at_end = bool(
-            re.search(IDLE_PROMPT_AT_END_PATTERN, clean_output, re.IGNORECASE | re.MULTILINE)
-        )
+        has_idle_signal = self._has_idle_signal(clean_output, tail_output)
 
         # Only treat ERROR/WAITING prompts as actionable if they appear after the last user message
         # and are not part of an assistant response.
@@ -102,7 +138,8 @@ class CodexProvider(BaseProvider):
                 return TerminalStatus.WAITING_USER_ANSWER
             if re.search(ERROR_PATTERN, tail_output, re.IGNORECASE | re.MULTILINE):
                 return TerminalStatus.ERROR
-        if has_idle_prompt_at_end:
+
+        if has_idle_signal:
             # Consider COMPLETED only if we see an assistant marker after the last user message.
             if last_user is not None:
                 if re.search(
