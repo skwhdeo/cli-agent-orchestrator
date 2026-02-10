@@ -56,10 +56,12 @@ The provider automatically extracts the last assistant response from terminal ou
 
 ## Configuration
 
-CAO's Codex provider currently launches `codex` and relies on your existing Codex CLI configuration/authentication.
+CAO's Codex provider launches `codex` and relies on your existing Codex CLI authentication.
 
 - `--provider codex` selects the provider.
-- `--agents <name>` is stored as terminal metadata and used for tmux window naming; it does not change Codex behavior.
+- `--agents <name>` selects the CAO agent profile.
+- If the profile includes `mcpServers`, CAO registers them in Codex before launch.
+- For `cao-mcp-server`, CAO injects `CAO_TERMINAL_ID=<current-terminal-id>` automatically.
 - Model/timeout/approval settings are configured in Codex CLI itself (outside of CAO).
 
 ## Workflows

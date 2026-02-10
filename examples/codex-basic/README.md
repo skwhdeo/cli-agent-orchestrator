@@ -98,7 +98,9 @@ The example includes pre-configured agent profiles for different Codex-based tas
 
 ## Setup
 
-No CAO-side agent installation is required for the `codex` provider. The `--agents` value is used for naming/metadata only.
+No CAO-side agent installation is required for the `codex` provider.
+The `--agents` value selects the CAO profile, and profile `mcpServers` entries are auto-registered in Codex at startup.
+For `cao-mcp-server`, CAO injects `CAO_TERMINAL_ID` automatically.
 
 ## Usage Examples
 

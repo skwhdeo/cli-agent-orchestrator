@@ -10,10 +10,10 @@ import requests
 from fastmcp import FastMCP
 from pydantic import Field
 
-from cli_agent_orchestrator.constants import API_BASE_URL, DEFAULT_PROVIDER
+from cli_agent_orchestrator.constants import API_BASE_URL
 from cli_agent_orchestrator.mcp_server.models import HandoffResult
 from cli_agent_orchestrator.models.terminal import TerminalStatus
-from cli_agent_orchestrator.utils.terminal import generate_session_name, wait_until_terminal_status
+from cli_agent_orchestrator.utils.terminal import wait_until_terminal_status
 
 logger = logging.getLogger(__name__)
 
@@ -52,60 +52,47 @@ def _create_terminal(
     Raises:
         Exception: If terminal creation fails
     """
-    provider = DEFAULT_PROVIDER
-
     # Get current terminal ID from environment
     current_terminal_id = os.environ.get("CAO_TERMINAL_ID")
-    if current_terminal_id:
-        # Get terminal metadata via API
-        response = requests.get(f"{API_BASE_URL}/terminals/{current_terminal_id}")
-        response.raise_for_status()
-        terminal_metadata = response.json()
+    if not current_terminal_id:
+        raise ValueError(
+            "CAO_TERMINAL_ID not set. Run handoff/assign from a CAO terminal and ensure "
+            "Codex MCP config passes CAO_TERMINAL_ID (e.g., via codex mcp add --env)."
+        )
 
-        provider = terminal_metadata["provider"]
-        session_name = terminal_metadata["session_name"]
+    # Get terminal metadata via API
+    response = requests.get(f"{API_BASE_URL}/terminals/{current_terminal_id}")
+    response.raise_for_status()
+    terminal_metadata = response.json()
 
-        # If no working_directory specified, get conductor's current directory
-        if working_directory is None:
-            try:
-                response = requests.get(
-                    f"{API_BASE_URL}/terminals/{current_terminal_id}/working-directory"
-                )
-                if response.status_code == 200:
-                    working_directory = response.json().get("working_directory")
-                    logger.info(f"Inherited working directory from conductor: {working_directory}")
-                else:
-                    logger.warning(
-                        f"Failed to get conductor's working directory (status {response.status_code}), "
-                        "will use server default"
-                    )
-            except Exception as e:
+    provider = terminal_metadata["provider"]
+    session_name = terminal_metadata["session_name"]
+
+    # If no working_directory specified, get conductor's current directory
+    if working_directory is None:
+        try:
+            response = requests.get(f"{API_BASE_URL}/terminals/{current_terminal_id}/working-directory")
+            if response.status_code == 200:
+                working_directory = response.json().get("working_directory")
+                logger.info(f"Inherited working directory from conductor: {working_directory}")
+            else:
                 logger.warning(
-                    f"Error fetching conductor's working directory: {e}, will use server default"
+                    f"Failed to get conductor's working directory (status {response.status_code}), "
+                    "will use server default"
                 )
+        except Exception as e:
+            logger.warning(
+                f"Error fetching conductor's working directory: {e}, will use server default"
+            )
 
-        # Create new terminal in existing session - always pass working_directory
-        params = {"provider": provider, "agent_profile": agent_profile}
-        if working_directory:
-            params["working_directory"] = working_directory
+    # Create new terminal in existing session - always pass working_directory
+    params = {"provider": provider, "agent_profile": agent_profile}
+    if working_directory:
+        params["working_directory"] = working_directory
 
-        response = requests.post(f"{API_BASE_URL}/sessions/{session_name}/terminals", params=params)
-        response.raise_for_status()
-        terminal = response.json()
-    else:
-        # Create new session with terminal
-        session_name = generate_session_name()
-        params = {
-            "provider": provider,
-            "agent_profile": agent_profile,
-            "session_name": session_name,
-        }
-        if working_directory:
-            params["working_directory"] = working_directory
-
-        response = requests.post(f"{API_BASE_URL}/sessions", params=params)
-        response.raise_for_status()
-        terminal = response.json()
+    response = requests.post(f"{API_BASE_URL}/sessions/{session_name}/terminals", params=params)
+    response.raise_for_status()
+    terminal = response.json()
 
     return terminal["id"], provider
 
@@ -177,24 +164,50 @@ async def _handoff_impl(
         # Send message to terminal
         _send_direct_input(terminal_id, message)
 
+        output = None
+
         # Monitor until completion with timeout
-        if not wait_until_terminal_status(
+        completed = wait_until_terminal_status(
             terminal_id, TerminalStatus.COMPLETED, timeout=timeout, polling_interval=1.0
-        ):
+        )
+
+        if completed:
+            response = requests.get(
+                f"{API_BASE_URL}/terminals/{terminal_id}/output", params={"mode": "last"}
+            )
+            response.raise_for_status()
+            output_data = response.json()
+            output = output_data["output"]
+        elif provider == "codex":
+            # Codex UI can return to IDLE without emitting a stable COMPLETED marker.
+            # If we're idle and can parse a response, treat handoff as successful.
+            wait_until_terminal_status(terminal_id, TerminalStatus.IDLE, timeout=5.0)
+            response = requests.get(
+                f"{API_BASE_URL}/terminals/{terminal_id}/output", params={"mode": "last"}
+            )
+            response.raise_for_status()
+            output_data = response.json()
+            candidate_output = output_data.get("output")
+            if (
+                isinstance(candidate_output, str)
+                and candidate_output.strip()
+                and "No Codex response found" not in candidate_output
+            ):
+                output = candidate_output
+            else:
+                return HandoffResult(
+                    success=False,
+                    message=f"Handoff timed out after {timeout} seconds",
+                    output=None,
+                    terminal_id=terminal_id,
+                )
+        else:
             return HandoffResult(
                 success=False,
                 message=f"Handoff timed out after {timeout} seconds",
                 output=None,
                 terminal_id=terminal_id,
             )
-
-        # Get the response
-        response = requests.get(
-            f"{API_BASE_URL}/terminals/{terminal_id}/output", params={"mode": "last"}
-        )
-        response.raise_for_status()
-        output_data = response.json()
-        output = output_data["output"]
 
         # Send provider-specific exit command to cleanup terminal
         response = requests.post(f"{API_BASE_URL}/terminals/{terminal_id}/exit")

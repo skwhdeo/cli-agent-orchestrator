@@ -2,12 +2,15 @@
 
 import logging
 import re
-from typing import Optional
+import shlex
+import time
+from typing import Any, Dict, Optional
 
 from cli_agent_orchestrator.clients.tmux import tmux_client
 from cli_agent_orchestrator.models.terminal import TerminalStatus
 from cli_agent_orchestrator.providers.base import BaseProvider
-from cli_agent_orchestrator.utils.terminal import wait_for_shell, wait_until_status
+from cli_agent_orchestrator.utils.agent_profiles import load_agent_profile
+from cli_agent_orchestrator.utils.terminal import wait_for_shell
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +22,8 @@ IDLE_PROMPT_IN_TAIL_PATTERN = rf"(?m)^\s*{IDLE_PROMPT_PATTERN}(?:\s|$).*$"
 IDLE_PROMPT_PATTERN_LOG = r"❯"
 ASSISTANT_PREFIX_PATTERN = r"^(?:assistant|codex|agent)\s*:"
 USER_PREFIX_PATTERN = r"^You\b"
+BULLET_RESPONSE_PATTERN = r"^\s*[•●]\s+.+$"
+NON_RESPONSE_BULLET_PATTERN = r"(?:Booting MCP server|esc to interrupt)"
 
 PROCESSING_PATTERN = r"\b(thinking|working|running|executing|processing|analyzing)\b"
 WAITING_PROMPT_PATTERN = r"^(?:Approve|Allow)\b.*\b(?:y/n|yes/no|yes|no)\b"
@@ -28,6 +33,10 @@ ERROR_PATTERN = r"^(?:Error:|ERROR:|Traceback \(most recent call last\):|panic:)
 # so the prompt is not necessarily the final line in tmux history.
 CODEX_STARTUP_BANNER_PATTERN = r"OpenAI Codex"
 CODEX_STATUS_LINE_PATTERN = r"\?\s+for shortcuts"
+WORKSPACE_TRUST_OPTION_PATTERN = (
+    r"allow Codex to work in this folder without asking for approval"
+)
+PRESS_ENTER_CONTINUE_PATTERN = r"Press enter to continue"
 
 
 class CodexProvider(BaseProvider):
@@ -44,18 +53,131 @@ class CodexProvider(BaseProvider):
         self._initialized = False
         self._agent_profile = agent_profile
 
+    def _build_mcp_bootstrap_command(self) -> Optional[str]:
+        """Build shell command that registers profile-defined MCP servers for Codex."""
+        if self._agent_profile is None:
+            return None
+
+        try:
+            profile = load_agent_profile(self._agent_profile)
+        except Exception as e:
+            logger.warning(
+                "Failed to load agent profile '%s' for Codex MCP bootstrap: %s",
+                self._agent_profile,
+                e,
+            )
+            return None
+
+        mcp_servers = profile.mcpServers
+        if not mcp_servers:
+            return None
+
+        commands = []
+        for server_name, server_config in mcp_servers.items():
+            if not isinstance(server_config, dict):
+                logger.warning(
+                    "Skipping MCP server '%s' with invalid config type: %s",
+                    server_name,
+                    type(server_config).__name__,
+                )
+                continue
+
+            command = server_config.get("command")
+            if not command:
+                logger.warning("Skipping MCP server '%s' because command is missing", server_name)
+                continue
+
+            args = server_config.get("args") or []
+            if not isinstance(args, list):
+                logger.warning("Skipping MCP server '%s' because args is not a list", server_name)
+                continue
+
+            env_vars: Dict[str, Any] = dict(server_config.get("env") or {})
+            if server_name == "cao-mcp-server":
+                # Ensure MCP calls carry sender identity for CAO routing.
+                env_vars["CAO_TERMINAL_ID"] = self.terminal_id
+
+            remove_cmd = shlex.join(["codex", "mcp", "remove", server_name])
+            commands.append(f"{remove_cmd} >/dev/null 2>&1 || true")
+
+            add_cmd_parts = ["codex", "mcp", "add", server_name]
+            for key, value in env_vars.items():
+                add_cmd_parts.extend(["--env", f"{key}={value}"])
+
+            stdio_cmd = shlex.join([str(command), *[str(arg) for arg in args]])
+            commands.append(f"{shlex.join(add_cmd_parts)} -- {stdio_cmd}")
+
+        if not commands:
+            return None
+
+        return "; ".join(commands)
+
+    def _build_launch_command(self) -> str:
+        """Build Codex launch command with optional MCP bootstrap."""
+        bootstrap_cmd = self._build_mcp_bootstrap_command()
+        if bootstrap_cmd:
+            return f"{bootstrap_cmd}; codex"
+        return "codex"
+
+    def _is_workspace_trust_prompt(self, clean_output: str) -> bool:
+        """Return True if Codex workspace trust onboarding prompt is visible."""
+        return bool(
+            re.search(WORKSPACE_TRUST_OPTION_PATTERN, clean_output, re.IGNORECASE)
+            and re.search(PRESS_ENTER_CONTINUE_PATTERN, clean_output, re.IGNORECASE)
+        )
+
+    def _has_response_after_user(self, output: str) -> bool:
+        return bool(
+            re.search(ASSISTANT_PREFIX_PATTERN, output, re.IGNORECASE | re.MULTILINE)
+            or re.search(BULLET_RESPONSE_PATTERN, output, re.IGNORECASE | re.MULTILINE)
+        )
+
+    def _extract_last_bullet_response(self, output: str) -> Optional[str]:
+        bullet_matches = list(
+            re.finditer(BULLET_RESPONSE_PATTERN, output, re.IGNORECASE | re.MULTILINE)
+        )
+        if not bullet_matches:
+            return None
+
+        for match in reversed(bullet_matches):
+            bullet_text = re.sub(r"^\s*[•●]\s*", "", match.group(0)).strip()
+            if bullet_text and not re.search(
+                NON_RESPONSE_BULLET_PATTERN, bullet_text, re.IGNORECASE
+            ):
+                return bullet_text
+
+        return None
+
     def initialize(self) -> bool:
         """Initialize Codex provider by starting codex command."""
         if not wait_for_shell(tmux_client, self.session_name, self.window_name, timeout=10.0):
             raise TimeoutError("Shell initialization timed out after 10 seconds")
 
-        tmux_client.send_keys(self.session_name, self.window_name, "codex")
+        tmux_client.send_keys(self.session_name, self.window_name, self._build_launch_command())
 
-        if not wait_until_status(self, TerminalStatus.IDLE, timeout=60.0, polling_interval=1.0):
-            raise TimeoutError("Codex initialization timed out after 60 seconds")
+        start_time = time.time()
+        trust_prompt_handled = False
+        while time.time() - start_time < 60.0:
+            output = tmux_client.get_history(self.session_name, self.window_name, tail_lines=80)
+            clean_output = re.sub(ANSI_CODE_PATTERN, "", output or "")
 
-        self._initialized = True
-        return True
+            if self._is_workspace_trust_prompt(clean_output):
+                if not trust_prompt_handled:
+                    logger.info("Detected Codex workspace trust prompt. Selecting option 1.")
+                    tmux_client.send_keys(self.session_name, self.window_name, "1")
+                    trust_prompt_handled = True
+                time.sleep(1.0)
+                continue
+
+            status = self.get_status()
+            logger.info(f"Waiting for {TerminalStatus.IDLE}, current status: {status}")
+            if status == TerminalStatus.IDLE:
+                self._initialized = True
+                return True
+
+            time.sleep(1.0)
+
+        raise TimeoutError("Codex initialization timed out after 60 seconds")
 
     def _has_idle_signal(self, clean_output: str, tail_output: str) -> bool:
         """Return True when output indicates Codex is waiting for input."""
@@ -107,12 +229,7 @@ class CodexProvider(BaseProvider):
 
         output_after_last_user = clean_output[last_user.start() :] if last_user else clean_output
         assistant_after_last_user = bool(
-            last_user
-            and re.search(
-                ASSISTANT_PREFIX_PATTERN,
-                output_after_last_user,
-                re.IGNORECASE | re.MULTILINE,
-            )
+            last_user and self._has_response_after_user(output_after_last_user)
         )
 
         has_idle_signal = self._has_idle_signal(clean_output, tail_output)
@@ -142,11 +259,7 @@ class CodexProvider(BaseProvider):
         if has_idle_signal:
             # Consider COMPLETED only if we see an assistant marker after the last user message.
             if last_user is not None:
-                if re.search(
-                    ASSISTANT_PREFIX_PATTERN,
-                    clean_output[last_user.start() :],
-                    re.IGNORECASE | re.MULTILINE,
-                ):
+                if self._has_response_after_user(clean_output[last_user.start() :]):
                     return TerminalStatus.COMPLETED
 
                 return TerminalStatus.IDLE
@@ -170,7 +283,16 @@ class CodexProvider(BaseProvider):
         )
 
         if not matches:
-            raise ValueError("No Codex response found - no assistant marker detected")
+            last_user = None
+            for match in re.finditer(USER_PREFIX_PATTERN, clean_output, re.IGNORECASE | re.MULTILINE):
+                last_user = match
+
+            output_scope = clean_output[last_user.end() :] if last_user else clean_output
+            bullet_text = self._extract_last_bullet_response(output_scope)
+            if not bullet_text:
+                raise ValueError("No Codex response found - no assistant marker detected")
+
+            return bullet_text
 
         last_match = matches[-1]
         start_pos = last_match.end()
